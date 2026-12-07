@@ -36,10 +36,12 @@
 //! rules together give the property, and each is load-bearing:
 //!
 //! 1. Every directory an entry needs is created here, one component at a time, and a component that
-//!    already exists as a symlink stops the entry. Nothing is ever written *through* a link.
-//! 2. A symlink is only created when its target stays inside the directory by component count, and
-//!    does not pass through a symlink this extraction has already created — the case that cannot be
-//!    judged textually is refused rather than guessed at.
+//!    already exists as a symlink stops the entry. A regular file entry is also skipped if its
+//!    destination path is already a symlink. Nothing is ever written *through* a link.
+//! 2. A symlink is only created when its target stays inside the directory by component count, does
+//!    not reference itself or pass through a symlink already created, and is not placed on a path
+//!    traversed by an earlier symlink's target. Refusing both directions makes the check
+//!    independent of archive entry order.
 //! 3. The paths of entries themselves are relative and may not climb out, which both archive
 //!    readers check for us.
 //!
@@ -99,7 +101,7 @@ fn untar(archive: &Path, into: &Path) -> io::Result<()> {
     tar.set_preserve_permissions(true);
     tar.set_overwrite(true);
 
-    let mut symlinks = HashSet::new();
+    let mut symlinks = Symlinks::default();
     let mut directories = Vec::new();
 
     for entry in tar.entries()? {
@@ -158,7 +160,7 @@ fn unzip(archive: &Path, into: &Path) -> Result<(), ArchiveError> {
 
     let file = BufReader::new(File::open(archive).map_err(extract)?);
     let mut zip = zip::ZipArchive::new(file).map_err(read)?;
-    let mut symlinks = HashSet::new();
+    let mut symlinks = Symlinks::default();
     let mut directories = Vec::new();
 
     for index in 0..zip.len() {
@@ -193,6 +195,10 @@ fn unzip(archive: &Path, into: &Path) -> Result<(), ArchiveError> {
             let mut destination = String::new();
             entry.read_to_string(&mut destination).map_err(extract)?;
             restore_symlink(&relative, Path::new(&destination), into, archive, &mut symlinks).map_err(extract)?;
+            continue;
+        }
+        if is_symlink(&target).map_err(extract)? {
+            warn!("Skipping {} from {}: it would be written through a symlink", relative.display(), archive.display());
             continue;
         }
 
@@ -241,27 +247,87 @@ fn prepare_directory(into: &Path, relative: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Symlinks accepted during one extraction, and every path prefix their targets traversed.
+///
+/// Tracking both sets makes the no-chained-symlinks rule independent of archive entry order: a new
+/// symlink cannot target a link already created, and a later symlink cannot be placed at any path
+/// an earlier symlink's target resolved through.
+#[derive(Default)]
+struct Symlinks {
+    created: HashSet<PathBuf>,
+    traversed: HashSet<PathBuf>,
+}
+
+impl Symlinks {
+    /// Validate `relative -> destination` against the extraction root and links accepted so far.
+    ///
+    /// Returns the normalized link path and the prefixes its target traversed, ready to pass to
+    /// [`Self::record`] once the link is on disk. Returns `None` if the link would escape,
+    /// reference itself, pass through a symlink already created, or sit on a path traversed by an
+    /// earlier symlink's target.
+    fn check(&self, relative: &Path, destination: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+        let link_path = normalize_relative(relative)?;
+        if self.traversed.contains(&link_path) {
+            return None;
+        }
+        let parent = link_path.parent().unwrap_or(Path::new(""));
+        let visited = target_prefixes(parent, destination, &self.created)?;
+        if visited.contains(&link_path) {
+            return None;
+        }
+        Some((link_path, visited))
+    }
+
+    fn record(&mut self, link_path: PathBuf, visited: Vec<PathBuf>) {
+        self.created.insert(link_path);
+        self.traversed.extend(visited);
+    }
+}
+
+/// Whether `path` already exists on disk as a symlink.
+fn is_symlink(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(metadata) => Ok(metadata.is_symlink()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Normalize a plain relative path by removing `.` components. Returns `None` for empty paths or
+/// paths containing `..`, a root directory, or a Windows prefix.
+fn normalize_relative(path: &Path) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!normalized.as_os_str().is_empty()).then_some(normalized)
+}
+
 /// Recreate a symlink read from an archive, if its target can be shown to stay inside `into`.
 ///
-/// `created` accumulates the links made so far, by path relative to `into`, and grows as they are.
+/// `symlinks` tracks both created links and target prefixes traversed so far, normalized relative
+/// to `into`, so entry order and leading `./` components cannot bypass the check.
 fn restore_symlink(
     relative: &Path,
     destination: &Path,
     into: &Path,
     archive: &Path,
-    created: &mut HashSet<PathBuf>,
+    symlinks: &mut Symlinks,
 ) -> io::Result<()> {
-    let parent = relative.parent().unwrap_or(Path::new(""));
-    if !link_stays_inside(parent, destination, created) {
+    let Some((link_path, visited)) = symlinks.check(relative, destination) else {
         warn!(
             "Skipping the symlink {} from {}: it points outside the target directory",
             relative.display(),
             archive.display()
         );
         return Ok(());
-    }
+    };
     if create_symlink(destination, &into.join(relative))? {
-        created.insert(relative.to_path_buf());
+        symlinks.record(link_path, visited);
     }
     Ok(())
 }
@@ -275,34 +341,38 @@ pub(crate) fn is_inside(path: &Path) -> bool {
 }
 
 /// Whether `link`, resolved against the directory `from` that holds it, stays inside the extraction
-/// root — `bin/java -> ../lib/java` does, `bin/x -> ../../etc/passwd` does not.
-///
-/// A target that runs through one of the symlinks in `created` is reported as outside. It may well
-/// not be, but where it lands depends on what that link points at, and walking the path textually
-/// is exactly the reasoning that does not survive a symlink. Refusing is the safe answer, and the
-/// case does not arise in a JRE.
+/// root (`bin/java -> ../lib/java` does, `bin/x -> ../../etc/passwd` does not) without passing
+/// through any symlink in `created`.
 fn link_stays_inside(from: &Path, link: &Path, created: &HashSet<PathBuf>) -> bool {
+    target_prefixes(from, link, created).is_some()
+}
+
+/// Walk `from.join(link)` component by component, returning every normalized prefix reached along
+/// the way, or `None` if the path escapes the root or passes through a symlink in `created`.
+fn target_prefixes(from: &Path, link: &Path, created: &HashSet<PathBuf>) -> Option<Vec<PathBuf>> {
     let mut resolved = PathBuf::new();
+    let mut visited = Vec::new();
     for component in from.join(link).components() {
         match component {
             Component::Normal(part) => {
                 resolved.push(part);
                 if created.contains(&resolved) {
-                    return false;
+                    return None;
                 }
+                visited.push(resolved.clone());
             }
             Component::CurDir => {}
             // `pop` is false only with nothing left to pop, which is the step out of the directory.
             Component::ParentDir => {
                 if !resolved.pop() {
-                    return false;
+                    return None;
                 }
             }
             // Anything rooted or prefixed leaves the directory by definition.
-            Component::RootDir | Component::Prefix(_) => return false,
+            Component::RootDir | Component::Prefix(_) => return None,
         }
     }
-    true
+    Some(visited)
 }
 
 /// Whether the link was created, so the caller only records the ones that exist.
@@ -443,10 +513,15 @@ pub(crate) mod tests {
         let mut builder = tar::Builder::new(gzip);
         for (name, target) in links {
             let mut header = tar::Header::new_gnu();
+            // Write raw header bytes directly so `./`-prefixed names survive into the archive.
+            let gnu = header.as_gnu_mut().unwrap();
+            gnu.name[..name.len()].copy_from_slice(name.as_bytes());
+            gnu.linkname[..target.len()].copy_from_slice(target.as_bytes());
             header.set_entry_type(tar::EntryType::Symlink);
             header.set_size(0);
             header.set_mode(0o777);
-            builder.append_link(&mut header, name, target).unwrap();
+            header.set_cksum();
+            builder.append(&header, io::empty()).unwrap();
         }
         builder.into_inner().unwrap().finish().unwrap();
         path
@@ -735,5 +810,115 @@ pub(crate) mod tests {
         assert!(!link_stays_inside(Path::new(""), Path::new("a/b/.."), &created));
         assert!(!link_stays_inside(Path::new(""), Path::new("a/b/c"), &created));
         assert!(link_stays_inside(Path::new(""), Path::new("a/other"), &created), "only that link is affected");
+    }
+
+    #[test]
+    fn refuses_a_symlink_placed_on_a_path_an_earlier_symlink_traversed() {
+        let mut symlinks = Symlinks::default();
+        let (path, visited) = symlinks.check(Path::new("escape"), Path::new("up/out/..")).unwrap();
+        symlinks.record(path, visited);
+
+        assert!(
+            symlinks.check(Path::new("up/out"), Path::new("..")).is_none(),
+            "creating up/out -> .. after escape -> up/out/.. would make escape resolve outside the root"
+        );
+    }
+
+    #[test]
+    fn recognises_a_dot_slash_prefixed_symlink_in_chain_checks() {
+        let mut symlinks = Symlinks::default();
+        let (path, visited) = symlinks.check(Path::new("./up/out"), Path::new("..")).unwrap();
+        symlinks.record(path, visited);
+
+        assert!(
+            symlinks.check(Path::new("escape"), Path::new("up/out/..")).is_none(),
+            "leading ./ must not hide a created symlink from later checks"
+        );
+    }
+
+    #[test]
+    fn refuses_a_self_referential_symlink() {
+        let symlinks = Symlinks::default();
+        assert!(symlinks.check(Path::new("up/out"), Path::new("../up/out/..")).is_none());
+    }
+
+    #[test]
+    fn allows_sibling_symlinks_pointing_to_the_same_target() {
+        let mut symlinks = Symlinks::default();
+        let (first_path, first_visited) = symlinks.check(Path::new("bin/java"), Path::new("../lib/java")).unwrap();
+        symlinks.record(first_path, first_visited);
+
+        assert!(symlinks.check(Path::new("bin/java17"), Path::new("../lib/java")).is_some());
+    }
+
+    /// Reversing the entry order of `skips_a_tar_symlink_that_escapes_through_another_symlink`
+    /// must still refuse the chain.
+    #[cfg(unix)]
+    #[test]
+    fn skips_a_tar_symlink_chain_regardless_of_entry_order() {
+        let dir = tempdir();
+        let archive = tar_gz_of_symlinks(dir.path(), "jre.tar.gz", &[("escape", "up/out/.."), ("up/out", "..")]);
+        let into = dir.path().join("into");
+        std::fs::create_dir(&into).unwrap();
+
+        extract(&archive, &into).unwrap();
+
+        assert_eq!(std::fs::read_link(into.join("escape")).unwrap(), Path::new("up/out/.."));
+        assert!(into.join("up/out").symlink_metadata().is_err(), "the second link would complete an escape chain");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_a_tar_symlink_through_a_dot_slash_prefixed_symlink() {
+        let dir = tempdir();
+        let archive = tar_gz_of_symlinks(dir.path(), "jre.tar.gz", &[("./up/out", ".."), ("escape", "up/out/..")]);
+        let into = dir.path().join("into");
+        std::fs::create_dir(&into).unwrap();
+
+        extract(&archive, &into).unwrap();
+
+        assert_eq!(std::fs::read_link(into.join("up/out")).unwrap(), Path::new(".."));
+        assert!(into.join("escape").symlink_metadata().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_a_zip_entry_that_would_overwrite_through_a_symlink() {
+        let dir = tempdir();
+        let path = dir.path().join("jre.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+        writer.start_file("target.txt", SimpleFileOptions::default().unix_permissions(0o644)).unwrap();
+        writer.write_all(b"original").unwrap();
+        writer.add_symlink("link", "target.txt", SimpleFileOptions::default()).unwrap();
+        writer.start_file("link", SimpleFileOptions::default().unix_permissions(0o644)).unwrap();
+        writer.write_all(b"overwritten").unwrap();
+        writer.finish().unwrap();
+        let into = dir.path().join("into");
+        std::fs::create_dir(&into).unwrap();
+
+        extract(&path, &into).unwrap();
+
+        assert_eq!(std::fs::read_to_string(into.join("target.txt")).unwrap(), "original");
+        assert!(into.join("link").symlink_metadata().unwrap().is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_a_zip_symlink_chain_escape() {
+        let dir = tempdir();
+        let path = dir.path().join("jre.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+        writer.add_symlink("escape", "up/out/../escaped", SimpleFileOptions::default()).unwrap();
+        writer.add_symlink("up/out", "..", SimpleFileOptions::default()).unwrap();
+        writer.start_file("escape", SimpleFileOptions::default().unix_permissions(0o644)).unwrap();
+        writer.write_all(b"evil").unwrap();
+        writer.finish().unwrap();
+        let into = dir.path().join("into");
+        std::fs::create_dir(&into).unwrap();
+
+        extract(&path, &into).unwrap();
+
+        assert!(!dir.path().join("escaped").exists(), "nothing is written outside the target directory");
+        assert!(into.join("up/out").symlink_metadata().is_err());
     }
 }
