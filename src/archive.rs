@@ -890,7 +890,9 @@ pub(crate) mod tests {
         writer.start_file("target.txt", SimpleFileOptions::default().unix_permissions(0o644)).unwrap();
         writer.write_all(b"original").unwrap();
         writer.add_symlink("link", "target.txt", SimpleFileOptions::default()).unwrap();
-        writer.start_file("link", SimpleFileOptions::default().unix_permissions(0o644)).unwrap();
+        // Use a distinct raw entry name that `enclosed_name()` resolves to `link`, since
+        // `ZipWriter` rejects duplicate raw names.
+        writer.start_file("./link", SimpleFileOptions::default().unix_permissions(0o644)).unwrap();
         writer.write_all(b"overwritten").unwrap();
         writer.finish().unwrap();
         let into = dir.path().join("into");
@@ -910,7 +912,9 @@ pub(crate) mod tests {
         let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
         writer.add_symlink("escape", "up/out/../escaped", SimpleFileOptions::default()).unwrap();
         writer.add_symlink("up/out", "..", SimpleFileOptions::default()).unwrap();
-        writer.start_file("escape", SimpleFileOptions::default().unix_permissions(0o644)).unwrap();
+        // Use a distinct raw entry name that `enclosed_name()` resolves to `escape`, since
+        // `ZipWriter` rejects duplicate raw names.
+        writer.start_file("./escape", SimpleFileOptions::default().unix_permissions(0o644)).unwrap();
         writer.write_all(b"evil").unwrap();
         writer.finish().unwrap();
         let into = dir.path().join("into");
