@@ -40,9 +40,10 @@ jobs:
           fetch-depth: 0
 
       - name: Set up tools
-        uses: jdx/mise-action@9b200bcecbfd6303e69a4a261b2e09e3757440a7 # v5.2.0
+        uses: SonarSource/mise-action-wrapper@de7d81e8857e26f7070351ca6fea2fa0346e4f51 # 2.2.1
         with:
           version: 2026.7.7
+          persist_github_token: false
 
       - name: Vault
         id: secrets
