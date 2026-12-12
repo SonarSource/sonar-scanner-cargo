@@ -53,7 +53,7 @@ jobs:
       - name: Set up tools
         uses: SonarSource/mise-action-wrapper@de7d81e8857e26f7070351ca6fea2fa0346e4f51 # 2.2.1
         with:
-          version: 2026.7.7
+          version: 2026.12.5
           persist_github_token: false
 
       - name: Check the pinned Rust version is consistent
@@ -219,7 +219,7 @@ jobs:
       - name: Set up tools
         uses: SonarSource/mise-action-wrapper@de7d81e8857e26f7070351ca6fea2fa0346e4f51 # 2.2.1
         with:
-          version: 2026.7.7
+          version: 2026.12.5
           persist_github_token: false
 
       - name: Add the Rust target
@@ -392,7 +392,7 @@ jobs:
       - name: Set up tools
         uses: SonarSource/mise-action-wrapper@de7d81e8857e26f7070351ca6fea2fa0346e4f51 # 2.2.1
         with:
-          version: 2026.7.7
+          version: 2026.12.5
           persist_github_token: false
 
       - name: Vault
